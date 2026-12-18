@@ -62,6 +62,7 @@ Flash, open logs — you should see `ST25R initialized successfully` and then a 
 | `nfcb_enabled` | `true` | Enable ISO 14443B (NFC-B) tag detection alongside NFC-A |
 | `aat_enabled` | `true` | Automatic Antenna Tuning — hill-climbing optimizer for max range (requires varicaps) |
 | `suppress_on_tag_for_isodep` | `false` | Skip the `on_tag` fire for ISO-DEP (Type 4A) tags. Recommended `true` for mixed passive + Android HCE deployments — see "Passive tags + HCE phones" below. |
+| `isodep_frame_timeout` | `309ms` | *ST25R300 only.* Longest wait for one ISO-DEP frame from the card, programmed into the chip's no-response timer (up to 19 s). Raise it for cards that ask for long S(WTX) extensions. |
 | `mifare_key_a` | `FFFFFFFFFFFF` | Mifare Classic Key A (12 hex chars) |
 | `mifare_key_b` | `FFFFFFFFFFFF` | Mifare Classic Key B (12 hex chars) |
 | `health_check_enabled` | `true` | Periodically verify chip identity via IC_IDENTITY register |

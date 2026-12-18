@@ -186,6 +186,12 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   /// PICC maximum frame size in bytes, from the ATS of the activated tag.
   uint16_t isodep_fsc() const { return this->isodep_fsc_; }
 
+  /// Longest wait for one ISO-DEP frame from the card. Applied by chips that
+  /// support it (ST25R300, where it sets the no-response timer while ISO-DEP
+  /// is active). Default 309 ms, the previous fixed value. A card that has
+  /// been granted a long S(WTX) can need more.
+  void set_isodep_frame_timeout_ms(uint32_t ms) { this->isodep_frame_timeout_ms_ = ms; }
+
   /// Check if the most recently selected tag supports ISO-DEP (SAK & 0x20).
   bool is_isodep_active() const { return this->last_sak_ & 0x20; }
 
@@ -295,6 +301,7 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   // Frame size the PICC advertised in its ATS. Defaults to the ISO minimum so
   // that a tag which sends a short ATS is still talked to correctly.
   uint16_t isodep_fsc_{32};
+  uint32_t isodep_frame_timeout_ms_{309};
   // Largest frame, in FSC terms (PCB + INF + CRC), this transport can put in
   // the chip FIFO in one write. Outgoing I-Blocks are chained at
   // min(FSC, this). The I2C transport overrides it: its write_fifo() moves at
