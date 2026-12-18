@@ -93,6 +93,30 @@ st25r_sim:
           run("rx63", echo(60, 0));
           run("rx64", echo(61, 0));
           run("rx65", echo(62, 0));
+          // Block chaining: a 135-byte command goes out as chained I-Blocks
+          // (FSC 64 from the sim's ATS) and a 200-byte answer comes back as
+          // chained I-Blocks (FSD 64 from our RATS) through send_apdu_ex().
+          run("tx135", echo(4, 130));
+          {
+            const uint8_t apdu[] = {0x80, 0xEF, 0x00, 200};
+            uint8_t resp[256];
+            size_t len = 0;
+            bool ok = id(reader1).send_apdu_ex(apdu, sizeof(apdu), resp, sizeof(resp), len);
+            bool data_ok = ok && len == 202;
+            for (size_t i = 0; data_ok && i < 200; i++) data_ok = resp[i] == (uint8_t) i;
+            uint8_t sw1 = (ok && len >= 2) ? resp[len - 2] : 0;
+            uint8_t sw2 = (ok && len >= 2) ? resp[len - 1] : 0;
+            ESP_LOGI("emulation_test", "ISODEP_APDU_EX rx200 ok=%d len=%u data=%d sw=%02X%02X",
+                     (int) ok, (unsigned) len, (int) data_ok, sw1, sw2);
+          }
+          {
+            // The same answer does not fit a 100-byte buffer: fail, never truncate.
+            const uint8_t apdu[] = {0x80, 0xEF, 0x00, 200};
+            uint8_t resp[100];
+            size_t len = 0;
+            bool ok = id(reader1).send_apdu_ex(apdu, sizeof(apdu), resp, sizeof(resp), len);
+            ESP_LOGI("emulation_test", "ISODEP_APDU_EX rx200small ok=%d len=%u", (int) ok, (unsigned) len);
+          }
 
   # Reader 2 — separate socket path; used to test multiple-reader scenarios
   - id: reader2

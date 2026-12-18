@@ -142,6 +142,13 @@ class ST25RSim : public st25r::ST25R {
   // Mifare Classic auth state machine.
   AuthState auth_state_{};
 
+  // ISO-DEP block chaining (ISO 14443-4 7.5.2). FSD comes from the reader's
+  // RATS; a chained command is reassembled in isodep_cmd_buf_ and a chained
+  // response is held in isodep_resp_pending_ until each R(ACK) asks for more.
+  uint16_t isodep_fsd_{256};
+  std::vector<uint8_t> isodep_cmd_buf_;
+  std::vector<uint8_t> isodep_resp_pending_;
+
   // ── Virtual RF field ──────────────────────────────────────────────────────
   std::vector<VirtualTag> virtual_tags_;
   std::mutex tags_mutex_;

@@ -1,5 +1,6 @@
 #include "st25r.h"
 #include "isodep_wtx.h"
+#include "isodep_apdu.h"
 #include "scan_step.h"
 #include "st25r3916_frame.h"
 #include "esphome/core/log.h"
@@ -1409,11 +1410,18 @@ void ST25R::aat_tune_() {
 // ── ISO 14443-4 (ISO-DEP / Type 4 tags) ─────────────────────────────────────
 
 bool ST25R::isodep_activate_(uint8_t *ats, uint8_t &ats_len) {
-  // Send RATS: 0xE0, FSDI=8 (256 bytes) | DID=0
-  uint8_t rats[] = {0xE0, 0x80};
-  uint8_t resp[64];
+  // Send RATS: 0xE0, FSDI=5 (64 bytes) | DID=0.
+  //
+  // This used to ask for FSDI=8, which is 256 bytes. Both chips' receive paths
+  // hold at most 64 bytes of one frame (kSt25r3916RxCapacity, and the ST25R300
+  // copy loop), so a card that took us at our word could send a frame that is
+  // dropped or truncated. Asking for 64 is honest, and costs nothing now that
+  // isodep_exchange_apdu() chains: a longer response arrives as more blocks.
+  uint8_t rats[] = {0xE0, 0x50};
+  uint8_t resp[kSt25r3916RxCapacity];  // transceive_ex() may fill up to 64 bytes
   uint8_t resp_len = 0;
   ats_len = 0;
+  this->isodep_fsc_ = 32;
 
   if (!this->transceive_(rats, sizeof(rats), resp, resp_len) || resp_len < 2) {
     ESP_LOGD(TAG, "ISO-DEP: RATS failed (resp_len=%u)", resp_len);
@@ -1421,11 +1429,13 @@ bool ST25R::isodep_activate_(uint8_t *ats, uint8_t &ats_len) {
   }
 
   // ATS: TL(1) + T0(1) + [TA] + [TB] + [TC] + [HB...]
-  ats_len = resp_len;
-  memcpy(ats, resp, resp_len);
+  // Callers pass a 64-byte ATS buffer; clamp rather than trust the length.
+  ats_len = resp_len > 64 ? 64 : resp_len;
+  memcpy(ats, resp, ats_len);
   this->isodep_block_number_ = 0;
+  this->isodep_fsc_ = isodep_parse_ats_fsc(resp, resp_len);
 
-  ESP_LOGD(TAG, "ISO-DEP: ATS received, TL=%u", resp[0]);
+  ESP_LOGD(TAG, "ISO-DEP: ATS received, TL=%u, FSC=%u", resp[0], this->isodep_fsc_);
 
   // PPS (Protocol and Parameter Selection) — negotiate higher bit rate if supported
   if (resp_len >= 2) {
@@ -1466,9 +1476,10 @@ bool ST25R::isodep_activate_(uint8_t *ats, uint8_t &ats_len) {
   return true;
 }
 
-bool ST25R::isodep_transceive_(const uint8_t *apdu, size_t apdu_len, uint8_t *resp, uint8_t &resp_len) {
-  // The S(WTX) state machine itself lives in the header-only helper
-  // isodep_process_loop() (see isodep_wtx.h) so it can be host-unit-tested
+bool ST25R::isodep_transceive_ex_(const uint8_t *apdu, size_t apdu_len, uint8_t *resp,
+                                  size_t resp_capacity, size_t &resp_len) {
+  // The ISO-DEP state machine itself lives in the header-only helper
+  // isodep_exchange_apdu() (see isodep_apdu.h) so it can be host-unit-tested
   // without the rest of the driver. We pass a lambda that wraps transceive_()
   // and emits the debug hex dump that proved load-bearing during the live
   // Android HCE bring-up on ST25R300.
@@ -1477,7 +1488,7 @@ bool ST25R::isodep_transceive_(const uint8_t *apdu, size_t apdu_len, uint8_t *re
   // is raised for diagnostics. On the ESP32-C6 target (4 MB flash, ~45% used)
   // the format strings are negligible. Remove only if a future audit shows
   // it actually matters.
-  uint8_t loop_count = 0;
+  uint16_t loop_count = 0;
   auto tx = [this, &loop_count](const uint8_t *frame, uint8_t frame_len,
                                  uint8_t *raw_resp, uint8_t &raw_len) -> bool {
     if (!this->transceive_(frame, frame_len, raw_resp, raw_len) || raw_len < 1) {
@@ -1495,8 +1506,24 @@ bool ST25R::isodep_transceive_(const uint8_t *apdu, size_t apdu_len, uint8_t *re
     return true;
   };
 
-  return isodep_process_loop(apdu, apdu_len, resp, resp_len,
-                             this->isodep_block_number_, tx);
+  const uint16_t max_tx = this->isodep_max_tx_frame_();
+  const uint16_t fsc = this->isodep_fsc_ < max_tx ? this->isodep_fsc_ : max_tx;
+  const bool ok = isodep_exchange_apdu(apdu, apdu_len, resp, resp_capacity, resp_len,
+                                       this->isodep_block_number_, fsc, tx);
+  if (!ok) {
+    ESP_LOGD(TAG, "ISO-DEP: exchange failed after %u frame(s), apdu_len=%u, fsc=%u",
+             loop_count, (unsigned) apdu_len, fsc);
+  }
+  return ok;
+}
+
+bool ST25R::isodep_transceive_(const uint8_t *apdu, size_t apdu_len, uint8_t *resp, uint8_t &resp_len) {
+  // Narrow path for callers with 64-byte buffers: bound the response to what
+  // those hold. Long commands are fine, they chain.
+  size_t len = 0;
+  const bool ok = this->isodep_transceive_ex_(apdu, apdu_len, resp, 63, len);
+  resp_len = ok ? static_cast<uint8_t>(len) : 0;
+  return ok;
 }
 
 std::unique_ptr<nfc::NfcTag> ST25R::read_tag_type4_(std::vector<uint8_t> &uid) {
@@ -2144,6 +2171,16 @@ bool ST25R::send_apdu(const uint8_t *apdu, size_t apdu_len, uint8_t *resp, uint8
     return false;
   }
   return this->isodep_transceive_(apdu, apdu_len, resp, resp_len);
+}
+
+bool ST25R::send_apdu_ex(const uint8_t *apdu, size_t apdu_len, uint8_t *resp,
+                         size_t resp_capacity, size_t &resp_len) {
+  resp_len = 0;
+  if (!(this->last_sak_ & 0x20)) {
+    ESP_LOGW(TAG, "send_apdu_ex: tag not ISO-DEP capable (SAK=0x%02X)", this->last_sak_);
+    return false;
+  }
+  return this->isodep_transceive_ex_(apdu, apdu_len, resp, resp_capacity, resp_len);
 }
 
 void ST25R::dump_config() {

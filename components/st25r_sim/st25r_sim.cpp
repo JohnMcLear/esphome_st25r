@@ -944,7 +944,13 @@ void ST25RSim::on_transmit_crc_() {
 
   // ── RATS (0xE0) — ISO 14443-4 activation ─────────────────────────────────
   if (cmd == 0xE0 && frame.size() >= 2) {
-    // Respond with basic ATS: TL=5, T0=0x75, TA=0x31, TB=0x02, TC=0x51
+    // FSDI is the high nibble of the RATS parameter byte (ISO 14443-4 table 5).
+    static const uint16_t kFsd[9] = {16, 24, 32, 40, 48, 64, 96, 128, 256};
+    uint8_t fsdi = frame[1] >> 4;
+    isodep_fsd_ = fsdi < 9 ? kFsd[fsdi] : 256;
+    isodep_cmd_buf_.clear();
+    isodep_resp_pending_.clear();
+    // Respond with basic ATS: TL=5, T0=0x75 (FSCI 5, 64 bytes), TA=0x31, TB=0x02, TC=0x51
     fifo_out_ = {0x05, 0x75, 0x31, 0x02, 0x51};
     append_crc_a_();
     pending_irq_main_ = IRQ_TXE | IRQ_RXE;
@@ -952,8 +958,42 @@ void ST25RSim::on_transmit_crc_() {
     return;
   }
 
+  // ── R(ACK) (ISO-DEP): the reader asks for the next block of a chained
+  // response. PCB 1010 x01x: bit 4 clear (ACK), bit 1 must be 1.
+  if ((cmd & 0xF6) == 0xA2 && frame.size() == 1 && !isodep_resp_pending_.empty()) {
+    size_t max_inf = isodep_fsd_ > 3 ? isodep_fsd_ - 3 : 1;
+    size_t n = std::min(max_inf, isodep_resp_pending_.size());
+    bool more = n < isodep_resp_pending_.size();
+    fifo_out_.clear();
+    fifo_out_.push_back((uint8_t)(0x02 | (cmd & 0x01) | (more ? 0x10 : 0x00)));
+    fifo_out_.insert(fifo_out_.end(), isodep_resp_pending_.begin(), isodep_resp_pending_.begin() + (int)n);
+    isodep_resp_pending_.erase(isodep_resp_pending_.begin(), isodep_resp_pending_.begin() + (int)n);
+    append_crc_a_();
+    pending_irq_main_ = IRQ_TXE | IRQ_RXE;
+    ESP_LOGV(TAG, "SIM R(ACK) → chained response block (%u bytes, more=%d)", (unsigned)n, (int)more);
+    return;
+  }
+
   // ── I-Block (ISO-DEP) — PCB byte starts with 0x02 or 0x03 ──────────────
   if ((cmd & 0xC2) == 0x02 && frame.size() >= 2) {
+    // Command chaining: a block with the chaining bit (0x10) is one fragment.
+    // Keep its INF and acknowledge with R(ACK) at the same block number; the
+    // last fragment (chaining bit clear) completes the APDU handled below.
+    if (cmd & 0x10) {
+      isodep_cmd_buf_.insert(isodep_cmd_buf_.end(), frame.begin() + 1, frame.end());
+      fifo_out_ = {(uint8_t)(0xA2 | (cmd & 0x01))};
+      append_crc_a_();
+      pending_irq_main_ = IRQ_TXE | IRQ_RXE;
+      ESP_LOGV(TAG, "SIM chained I-Block → R(ACK) (%u bytes so far)", (unsigned)isodep_cmd_buf_.size());
+      return;
+    }
+    if (!isodep_cmd_buf_.empty()) {
+      isodep_cmd_buf_.insert(isodep_cmd_buf_.end(), frame.begin() + 1, frame.end());
+      frame.assign(1, cmd);
+      frame.insert(frame.end(), isodep_cmd_buf_.begin(), isodep_cmd_buf_.end());
+      isodep_cmd_buf_.clear();
+    }
+    isodep_resp_pending_.clear();
     // I-Block with APDU. Check for SELECT NDEF app (INS=0xA4, P1=0x04)
     // Respond with 9000 (success) for known commands, 6A82 (not found) for others
     uint8_t pcb_resp = 0x02 | ((cmd ^ 0x01) & 0x01);  // toggle block number
@@ -972,6 +1012,23 @@ void ST25RSim::on_transmit_crc_() {
       for (uint8_t i = 0; i < n; i++) fifo_out_.push_back(i);
       fifo_out_.push_back(0x90);
       fifo_out_.push_back(0x00);
+    } else if (frame.size() >= 5 && frame[1] == 0x80 && frame[2] == 0xEF) {
+      // Test-only CHAINED ECHO: 80 EF <n hi> <n lo> [Lc data...] → n bytes
+      // 0x00, 0x01, ... (mod 256) + 9000, sent with response chaining when it
+      // does not fit the FSD the reader asked for in RATS. Each fragment is
+      // carried by an R(ACK) from the reader (handled above).
+      size_t n = ((size_t)frame[3] << 8) | frame[4];
+      std::vector<uint8_t> inf;
+      for (size_t i = 0; i < n; i++) inf.push_back((uint8_t)i);
+      inf.push_back(0x90);
+      inf.push_back(0x00);
+      size_t max_inf = isodep_fsd_ > 3 ? isodep_fsd_ - 3 : 1;
+      size_t first = std::min(max_inf, inf.size());
+      bool more = first < inf.size();
+      fifo_out_.clear();
+      fifo_out_.push_back((uint8_t)(0x02 | (cmd & 0x01) | (more ? 0x10 : 0x00)));
+      fifo_out_.insert(fifo_out_.end(), inf.begin(), inf.begin() + (int)first);
+      isodep_resp_pending_.assign(inf.begin() + (int)first, inf.end());
     } else if (frame.size() >= 6 && frame[1] == 0x00 && frame[2] == 0xA4 && frame[3] == 0x04) {
       // SELECT by name — respond success
       fifo_out_ = {pcb_resp, 0x90, 0x00};

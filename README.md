@@ -381,6 +381,8 @@ on_tag:
 
 > **Note:** `send_apdu()` can be called multiple times within the same `on_tag` lambda for multi-step conversations. The I-Block block number toggles automatically.
 
+> **Long APDUs:** commands and responses longer than one ISO-DEP frame are carried with I-Block chaining in both directions. `send_apdu()` chains long commands but bounds the response to 63 bytes. For longer responses use `send_apdu_ex(apdu, apdu_len, resp, resp_capacity, resp_len)`, which takes `size_t` lengths and fails rather than truncating if the response does not fit `resp_capacity`.
+
 ---
 
 ## Troubleshooting
