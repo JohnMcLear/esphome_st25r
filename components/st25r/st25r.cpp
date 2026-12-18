@@ -1438,7 +1438,7 @@ bool ST25R::isodep_activate_(uint8_t *ats, uint8_t &ats_len) {
   ESP_LOGD(TAG, "ISO-DEP: ATS received, TL=%u, FSC=%u", resp[0], this->isodep_fsc_);
 
   // PPS (Protocol and Parameter Selection) — negotiate higher bit rate if supported
-  if (resp_len >= 2) {
+  if (resp_len >= 2 && this->isodep_pps_supported_()) {
     uint8_t t0 = resp[1];
     bool has_ta = (t0 & 0x10) != 0;
     if (has_ta && resp_len >= 3) {

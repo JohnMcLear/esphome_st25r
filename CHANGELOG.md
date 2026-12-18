@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Test YAML configs moved to `tests/` folder
 
 ### Fixed
+- **ST25R300 PPS wrote the wrong register** (`st25r300`, `st25r300_spi`): ISO-DEP activation could negotiate 212 or 424 kbit/s with PPS and then wrote the ST25R3916 `BIT_RATE` address, which is `TX_MOD1` (AM modulation) on the ST25R300. The card moved bit rate, the reader did not, and its modulation setting was overwritten. The ST25R300 now stays at 106 kbit/s and does not send PPS.
 - **ISO-DEP gave up after 8 S(WTX) waits** (`st25r`, `st25r300`): a Java Card applet doing public key work was logged asking for 14 waits in one exchange, and the reader abandoned it at the 9th and reported no answer. The limit is now 40 waits in a row, per frame (`kIsodepMaxWtxWaits`).
 - **RATS asked for frames the receive path cannot hold** (`st25r`, `st25r300`): FSDI was 8 (256 bytes) while both chips' `transceive_ex()` keep at most 64 bytes of one frame. RATS now asks for FSDI 5 (64 bytes); a longer response chains. The I2C transport, whose `write_fifo()` moves at most 64 bytes, also chains outgoing frames at 64 whatever the card's FSC.
 - **ISO-DEP transceive callables were copied per call**: the helper took the callable by value, so a stateful one lost its state. Now taken by reference.

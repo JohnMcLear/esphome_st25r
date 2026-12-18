@@ -300,6 +300,10 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   // min(FSC, this). The I2C transport overrides it: its write_fifo() moves at
   // most 64 bytes.
   virtual uint16_t isodep_max_tx_frame_() const { return 256; }
+  // Whether isodep_activate_() may negotiate a higher bit rate with PPS. The
+  // PPS path writes the ST25R3916 BIT_RATE register, so a chip with a
+  // different register map must not ask the card to change speed.
+  virtual bool isodep_pps_supported_() const { return true; }
   // ST25R3916 transceive_ex(): keep the two trailing FIFO bytes of a with-CRC
   // exchange instead of stripping them as CRC. Only for responses that carry
   // no CRC, i.e. the Mifare Classic AUTH nonce.
