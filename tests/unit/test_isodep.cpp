@@ -262,7 +262,7 @@ static void test_wtx_is_granted_and_echoed() {
 static void test_endless_wtx_gives_up() {
   BEGIN_TEST("A PICC that only ever asks for more time is eventually abandoned");
   ScriptedPicc picc;
-  for (int i = 0; i < 40; ++i) {
+  for (int i = 0; i < 200; ++i) {
     picc.responses.push_back(swtx(0x01));
   }
 
@@ -274,6 +274,79 @@ static void test_endless_wtx_gives_up() {
   ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
                                     resp_len, block, 128, picc));
   ASSERT_TRUE(picc.sent.size() <= kIsodepMaxWtxWaits + 2);
+  END_TEST();
+}
+
+static void test_wtx_limit_is_40() {
+  BEGIN_TEST("The S(WTX) limit is 40 waits in a row");
+  // A card doing public key work was seen asking for 14 waits in one
+  // exchange; the old limit of 8 abandoned it.
+  ASSERT_EQ(kIsodepMaxWtxWaits, 40);
+  ASSERT_EQ(kIsodepMaxWtx, kIsodepMaxWtxWaits);
+  END_TEST();
+}
+
+static void test_wtx_up_to_limit_succeeds() {
+  BEGIN_TEST("Exactly kIsodepMaxWtxWaits waits are granted and the answer is taken");
+  ScriptedPicc picc;
+  for (int i = 0; i < kIsodepMaxWtxWaits; ++i) {
+    picc.responses.push_back(swtx(0x01));
+  }
+  picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 64, picc));
+  ASSERT_EQ(resp_len, 2);
+  // The command, then one S(WTX) grant per wait.
+  ASSERT_EQ(picc.sent.size(), kIsodepMaxWtxWaits + 1);
+  ASSERT_EQ(block, 1);
+  END_TEST();
+}
+
+static void test_wtx_one_past_limit_fails() {
+  BEGIN_TEST("One wait past kIsodepMaxWtxWaits abandons the exchange");
+  ScriptedPicc picc;
+  for (int i = 0; i < kIsodepMaxWtxWaits + 1; ++i) {
+    picc.responses.push_back(swtx(0x01));
+  }
+  picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+
+  ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                    resp_len, block, 64, picc));
+  // The extra wait is not granted, and the block number is not moved.
+  ASSERT_EQ(picc.sent.size(), kIsodepMaxWtxWaits + 1);
+  ASSERT_EQ(block, 0);
+  END_TEST();
+}
+
+static void test_wtx_limit_applies_per_frame() {
+  BEGIN_TEST("The S(WTX) limit counts per frame, not per chained exchange");
+  // 30 waits before the R(ACK) of a chained command and 30 more before the
+  // answer: 60 in the exchange, never more than 40 in a row.
+  ScriptedPicc picc;
+  for (int i = 0; i < 30; ++i) picc.responses.push_back(swtx(0x01));
+  picc.responses.push_back(rack(0));
+  for (int i = 0; i < 30; ++i) picc.responses.push_back(swtx(0x01));
+  picc.responses.push_back(iblock(1, false, {0x90, 0x00}));
+
+  std::vector<uint8_t> apdu = ramp(100);
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+
+  ASSERT_TRUE(isodep_exchange_apdu(apdu.data(), apdu.size(), resp, sizeof(resp),
+                                   resp_len, block, 64, picc));
+  ASSERT_EQ(resp_len, 2);
   END_TEST();
 }
 
@@ -595,6 +668,10 @@ int main() {
 
   test_wtx_is_granted_and_echoed();
   test_endless_wtx_gives_up();
+  test_wtx_limit_is_40();
+  test_wtx_up_to_limit_succeeds();
+  test_wtx_one_past_limit_fails();
+  test_wtx_limit_applies_per_frame();
   test_wtx_during_receive_chain();
 
   test_send_chaining();

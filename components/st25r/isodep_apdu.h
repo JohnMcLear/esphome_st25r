@@ -63,8 +63,12 @@ namespace esphome {
 namespace st25r {
 
 // Up to this many S(WTX) waits in a row before giving up. Android HCE cold
-// start has been seen to issue 1-3 in succession on first tap.
-static constexpr uint8_t kIsodepMaxWtxWaits = 8;
+// start has been seen to issue 1-3 in succession on first tap. A Java Card
+// applet doing public key work has been logged asking for 14 in one exchange
+// (about 560 ms in total), and at 8 the reader gave up and reported no
+// answer. 40 leaves headroom; a card that keeps asking is still abandoned,
+// and each wait is bounded by the frame timeout below us.
+static constexpr uint8_t kIsodepMaxWtxWaits = 40;
 
 // Guard against a PICC that chains without ever terminating.
 static constexpr uint16_t kIsodepMaxBlocks = 256;
