@@ -62,12 +62,34 @@
 namespace esphome {
 namespace st25r {
 
-// Up to this many S(WTX) waits in a row before giving up. Android HCE cold
-// start has been seen to issue 1-3 in succession on first tap. A Java Card
-// applet doing public key work has been logged asking for 14 in one exchange
-// (about 560 ms in total), and at 8 the reader gave up and reported no
-// answer. 40 leaves headroom; a card that keeps asking is still abandoned,
-// and each wait is bounded by the frame timeout below us.
+// How long a card may keep the reader waiting with S(WTX), per command.
+//
+// This is a time budget and not a count, on purpose. How many S(WTX) a card
+// sends for the same work depends on the coupling: a weak field or a small
+// antenna slows the card down and it asks more often. A Java Card applet doing
+// public key work has been logged asking for 14 in one exchange (about 560 ms
+// in total) on one reader, and the same card can ask for several times that on
+// another. A count that suits one antenna cuts the card off on the next; a few
+// seconds of patience suits both.
+//
+// The budget runs from the start of the command to the moment an S(WTX)
+// request arrives. A request inside the budget is granted, one outside it ends
+// the exchange. The wait that was last granted is still bounded by the frame
+// timeout below us, so the worst case is the budget plus one frame timeout.
+//
+// It only bounds waiting the card asks for. A command that needs no S(WTX) is
+// never cut off by it, however long its frames take.
+static constexpr uint32_t kIsodepWtxBudgetMs = 5000;
+
+// Backstop for the time budget: a clock that never advances, or a card that
+// answers S(WTX) as fast as the reader can grant it, must still end. At about
+// 2.5 ms for the shortest possible grant and request, 5 s is 2000 of them.
+static constexpr uint16_t kIsodepWtxRunawayWaits = 4096;
+
+// The limit when the caller has no clock: this many S(WTX) waits in a row, per
+// frame. That is the host tests and nothing that talks to a real card; a
+// reader should pass a clock to isodep_exchange_apdu() and get the budget
+// above. Kept at 40, which is where the count stood before the budget existed.
 static constexpr uint8_t kIsodepMaxWtxWaits = 40;
 
 // Guard against a PICC that chains without ever terminating.
@@ -149,20 +171,59 @@ inline IsodepFrameKind isodep_classify(const uint8_t *raw, uint8_t raw_len) {
   return (pcb & kPcbChaining) ? IsodepFrameKind::IBlockChaining : IsodepFrameKind::IBlock;
 }
 
+/// S(WTX) policy for a caller with no clock: a count of waits in a row, reset
+/// at the start of every frame.
+struct IsodepWtxCountLimit {
+  uint8_t waits = 0;
+  void begin_frame() { this->waits = 0; }
+  bool allow_wait() {
+    if (this->waits >= kIsodepMaxWtxWaits) {
+      return false;
+    }
+    ++this->waits;
+    return true;
+  }
+};
+
+/// S(WTX) policy for a reader: a time budget for the whole command. `Now` is a
+/// callable returning milliseconds as uint32_t; it may wrap.
+template <typename Now>
+struct IsodepWtxTimeBudget {
+  Now &now;
+  uint32_t budget_ms;
+  uint32_t started_ms;
+  uint16_t waits;
+
+  IsodepWtxTimeBudget(Now &clock, uint32_t budget)
+      : now(clock), budget_ms(budget), started_ms(clock()), waits(0) {}
+
+  void begin_frame() {}
+  bool allow_wait() {
+    if (this->waits >= kIsodepWtxRunawayWaits) {
+      return false;
+    }
+    ++this->waits;
+    // Unsigned subtraction, so a clock that wraps mid command still measures
+    // the elapsed time correctly.
+    return static_cast<uint32_t>(this->now() - this->started_ms) < this->budget_ms;
+  }
+};
+
 /// Send one frame and absorb any run of S(WTX) requests, returning the first
-/// frame that is not a wait. Returns false if the PICC keeps asking for time
-/// past kIsodepMaxWtxWaits, or the transceive fails, or it deselects.
-template <typename Tx>
+/// frame that is not a wait. Returns false if the PICC asks for more time than
+/// `wtx` allows, or the transceive fails, or it deselects.
+template <typename Tx, typename Wtx>
 inline bool isodep_send_and_settle(const uint8_t *frame, uint8_t frame_len,
                                    uint8_t *raw, uint8_t &raw_len,
-                                   IsodepFrameKind &kind, Tx &tx) {
+                                   IsodepFrameKind &kind, Tx &tx, Wtx &wtx) {
   // Two bytes is the largest frame this ever rewrites in place (an S(WTX)
   // grant), but it starts as a copy of whatever the caller built.
   uint8_t out[kIsodepMaxFrame];
   uint8_t out_len = frame_len;
   std::memcpy(out, frame, frame_len);
 
-  for (uint8_t wait = 0; wait <= kIsodepMaxWtxWaits; ++wait) {
+  wtx.begin_frame();
+  while (true) {
     raw_len = 0;
     if (!tx(out, out_len, raw, raw_len)) {
       return false;
@@ -171,12 +232,14 @@ inline bool isodep_send_and_settle(const uint8_t *frame, uint8_t frame_len,
     if (kind != IsodepFrameKind::SWtxRequest) {
       return kind != IsodepFrameKind::Unusable && kind != IsodepFrameKind::Deselect;
     }
+    if (!wtx.allow_wait()) {
+      return false;
+    }
     // Grant the wait by echoing WTXM back in an S(WTX) response.
     out[0] = kPcbSWtxResponse;
     out[1] = raw[1];
     out_len = 2;
   }
-  return false;
 }
 
 /// Full APDU exchange with chaining in both directions.
@@ -184,10 +247,10 @@ inline bool isodep_send_and_settle(const uint8_t *frame, uint8_t frame_len,
 /// On success `resp` holds the assembled response INF with every PCB stripped,
 /// and `resp_len` its length. `block_number_io` is left where the next exchange
 /// should pick it up.
-template <typename Tx>
+template <typename Tx, typename Wtx>
 inline bool isodep_exchange_apdu_frames_(const uint8_t *apdu, size_t apdu_len,
                                          uint8_t *resp, size_t resp_capacity, size_t &resp_len,
-                                         uint8_t &block_number_io, uint16_t fsc, Tx &tx) {
+                                         uint8_t &block_number_io, uint16_t fsc, Tx &tx, Wtx &wtx) {
   resp_len = 0;
   if (apdu == nullptr || apdu_len == 0 || resp == nullptr) {
     return false;
@@ -211,7 +274,7 @@ inline bool isodep_exchange_apdu_frames_(const uint8_t *apdu, size_t apdu_len,
                                     (more ? kPcbChaining : 0));
     std::memcpy(frame + 1, apdu + sent, chunk);
 
-    if (!isodep_send_and_settle(frame, static_cast<uint8_t>(chunk + 1), raw, raw_len, kind, tx)) {
+    if (!isodep_send_and_settle(frame, static_cast<uint8_t>(chunk + 1), raw, raw_len, kind, tx, wtx)) {
       return false;
     }
     sent += chunk;
@@ -253,21 +316,42 @@ inline bool isodep_exchange_apdu_frames_(const uint8_t *apdu, size_t apdu_len,
 
     // More to come: acknowledge with R(ACK) at the freshly toggled number.
     frame[0] = static_cast<uint8_t>(kPcbRAckBase | (block_number_io & 0x01));
-    if (!isodep_send_and_settle(frame, 1, raw, raw_len, kind, tx)) {
+    if (!isodep_send_and_settle(frame, 1, raw, raw_len, kind, tx, wtx)) {
       return false;
     }
   }
   return false;  // PICC chained without end.
 }
 
-/// See above. On failure `resp_len` is 0, so a caller that ignores the return
-/// value does not read a partly assembled response as if it were whole.
+/// Full APDU exchange for a reader: S(WTX) waiting is bounded by a time budget
+/// for the whole command (see kIsodepWtxBudgetMs). `now` is a callable
+/// returning a millisecond count as uint32_t, taken by reference like `tx`.
+///
+/// On failure `resp_len` is 0, so a caller that ignores the return value does
+/// not read a partly assembled response as if it were whole.
+template <typename Tx, typename Now>
+inline bool isodep_exchange_apdu(const uint8_t *apdu, size_t apdu_len,
+                                 uint8_t *resp, size_t resp_capacity, size_t &resp_len,
+                                 uint8_t &block_number_io, uint16_t fsc, Tx &tx, Now &now,
+                                 uint32_t wtx_budget_ms = kIsodepWtxBudgetMs) {
+  IsodepWtxTimeBudget<Now> wtx(now, wtx_budget_ms);
+  const bool ok = isodep_exchange_apdu_frames_(apdu, apdu_len, resp, resp_capacity, resp_len,
+                                               block_number_io, fsc, tx, wtx);
+  if (!ok) {
+    resp_len = 0;
+  }
+  return ok;
+}
+
+/// The same exchange with no clock: S(WTX) waiting is bounded by a count per
+/// frame (kIsodepMaxWtxWaits). For host tests; a reader passes a clock.
 template <typename Tx>
 inline bool isodep_exchange_apdu(const uint8_t *apdu, size_t apdu_len,
                                  uint8_t *resp, size_t resp_capacity, size_t &resp_len,
                                  uint8_t &block_number_io, uint16_t fsc, Tx &tx) {
+  IsodepWtxCountLimit wtx;
   const bool ok = isodep_exchange_apdu_frames_(apdu, apdu_len, resp, resp_capacity, resp_len,
-                                               block_number_io, fsc, tx);
+                                               block_number_io, fsc, tx, wtx);
   if (!ok) {
     resp_len = 0;
   }

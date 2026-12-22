@@ -32,7 +32,8 @@
 //    enforces.
 //
 //  * S(WTX) requests are acknowledged and the wait re-entered, up to
-//    kIsodepMaxWtxWaits times (see isodep_apdu.h).
+//    kIsodepMaxWtxWaits times. This wrapper takes no clock, so it gets the
+//    count and not the time budget; see isodep_apdu.h for the difference.
 //
 //  * S(DESELECT), a stray R(NAK) or a truncated frame all return false.
 //

@@ -1508,11 +1508,15 @@ bool ST25R::isodep_transceive_ex_(const uint8_t *apdu, size_t apdu_len, uint8_t 
 
   const uint16_t max_tx = this->isodep_max_tx_frame_();
   const uint16_t fsc = this->isodep_fsc_ < max_tx ? this->isodep_fsc_ : max_tx;
+  // The clock turns the S(WTX) limit into a time budget per command
+  // (kIsodepWtxBudgetMs) and not a count of waits.
+  auto now = []() -> uint32_t { return millis(); };
+  const uint32_t started = millis();
   const bool ok = isodep_exchange_apdu(apdu, apdu_len, resp, resp_capacity, resp_len,
-                                       this->isodep_block_number_, fsc, tx);
+                                       this->isodep_block_number_, fsc, tx, now);
   if (!ok) {
-    ESP_LOGD(TAG, "ISO-DEP: exchange failed after %u frame(s), apdu_len=%u, fsc=%u",
-             loop_count, (unsigned) apdu_len, fsc);
+    ESP_LOGD(TAG, "ISO-DEP: exchange failed after %u frame(s) and %u ms, apdu_len=%u, fsc=%u",
+             loop_count, (unsigned) (millis() - started), (unsigned) apdu_len, fsc);
   }
   return ok;
 }

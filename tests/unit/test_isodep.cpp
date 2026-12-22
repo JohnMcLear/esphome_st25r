@@ -101,6 +101,26 @@ struct ScriptedPicc {
   }
 };
 
+/// A clock the tests drive by hand. Every transceive costs `step_ms`, which is
+/// how a card that keeps the reader waiting shows up on the reader's side.
+struct FakeClock {
+  uint32_t now_ms = 0;
+  uint32_t operator()() const { return now_ms; }
+};
+
+/// ScriptedPicc, with every frame it answers taking `step_ms` on the clock.
+struct TimedPicc {
+  ScriptedPicc picc;
+  FakeClock *clock = nullptr;
+  uint32_t step_ms = 0;
+
+  bool operator()(const uint8_t *frame, uint8_t frame_len,
+                  uint8_t *raw_resp, uint8_t &raw_len) {
+    clock->now_ms += step_ms;
+    return picc(frame, frame_len, raw_resp, raw_len);
+  }
+};
+
 /// Build an I-Block: payload prefixed with a PCB.
 static Frame iblock(uint8_t block_num, bool chaining, const std::vector<uint8_t> &payload) {
   Frame f;
@@ -278,7 +298,7 @@ static void test_endless_wtx_gives_up() {
 }
 
 static void test_wtx_limit_is_40() {
-  BEGIN_TEST("The S(WTX) limit is 40 waits in a row");
+  BEGIN_TEST("With no clock, the S(WTX) limit is 40 waits in a row");
   // A card doing public key work was seen asking for 14 waits in one
   // exchange; the old limit of 8 abandoned it.
   ASSERT_EQ(kIsodepMaxWtxWaits, 40);
@@ -346,6 +366,193 @@ static void test_wtx_limit_applies_per_frame() {
 
   ASSERT_TRUE(isodep_exchange_apdu(apdu.data(), apdu.size(), resp, sizeof(resp),
                                    resp_len, block, 64, picc));
+  ASSERT_EQ(resp_len, 2);
+  END_TEST();
+}
+
+// ── S(WTX) against a time budget ─────────────────────────────────────────────
+//
+// With a clock, waiting is bounded by time per command and not by a count. A
+// weak field or a small antenna makes a card ask more often for the same work,
+// so a count that suits one coupling cuts off another.
+
+static void test_wtx_budget_allows_many_short_waits() {
+  BEGIN_TEST("Time budget: 100 waits of 40 ms are granted, well past the count limit");
+  FakeClock clock;
+  TimedPicc picc;
+  picc.clock = &clock;
+  picc.step_ms = 40;
+  for (int i = 0; i < 100; ++i) picc.picc.responses.push_back(swtx(0x01));
+  picc.picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 64, picc, clock));
+  ASSERT_EQ(resp_len, 2);
+  ASSERT_EQ(picc.picc.sent.size(), 101);
+  ASSERT_EQ(block, 1);
+  END_TEST();
+}
+
+static void test_wtx_budget_expires() {
+  BEGIN_TEST("Time budget: a card still asking after the budget is abandoned");
+  FakeClock clock;
+  TimedPicc picc;
+  picc.clock = &clock;
+  picc.step_ms = 100;
+  for (int i = 0; i < 200; ++i) picc.picc.responses.push_back(swtx(0x01));
+  picc.picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 99;
+  uint8_t block = 0;
+
+  ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                    resp_len, block, 64, picc, clock, 1000));
+  // Requests seen at 100, 200 .. 900 ms are granted; the one at 1000 is not.
+  // That is the command plus nine grants.
+  ASSERT_EQ(picc.picc.sent.size(), 10);
+  ASSERT_EQ(resp_len, 0);
+  ASSERT_EQ(block, 0);
+  END_TEST();
+}
+
+static void test_wtx_budget_default_is_five_seconds() {
+  BEGIN_TEST("Time budget: the default is 5 s per command");
+  ASSERT_EQ(kIsodepWtxBudgetMs, 5000);
+
+  FakeClock clock;
+  TimedPicc picc;
+  picc.clock = &clock;
+  picc.step_ms = 50;
+  // 99 waits end at 4950 ms, inside the budget. The 100th request arrives at
+  // 5000 ms and is refused.
+  for (int i = 0; i < 99; ++i) picc.picc.responses.push_back(swtx(0x01));
+  picc.picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 64, picc, clock));
+
+  FakeClock clock2;
+  TimedPicc picc2;
+  picc2.clock = &clock2;
+  picc2.step_ms = 50;
+  for (int i = 0; i < 100; ++i) picc2.picc.responses.push_back(swtx(0x01));
+  picc2.picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+  block = 0;
+  ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                    resp_len, block, 64, picc2, clock2));
+  END_TEST();
+}
+
+static void test_wtx_budget_is_per_command() {
+  BEGIN_TEST("Time budget: it covers the whole command, across chained frames");
+  // 600 ms of waiting before the R(ACK) of a chained command and 600 ms more
+  // before the answer. Either run fits a 1 s budget alone; together they do not.
+  FakeClock clock;
+  TimedPicc picc;
+  picc.clock = &clock;
+  picc.step_ms = 100;
+  for (int i = 0; i < 5; ++i) picc.picc.responses.push_back(swtx(0x01));
+  picc.picc.responses.push_back(rack(0));
+  for (int i = 0; i < 5; ++i) picc.picc.responses.push_back(swtx(0x01));
+  picc.picc.responses.push_back(iblock(1, false, {0x90, 0x00}));
+
+  std::vector<uint8_t> apdu = ramp(100);
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+
+  ASSERT_FALSE(isodep_exchange_apdu(apdu.data(), apdu.size(), resp, sizeof(resp),
+                                    resp_len, block, 64, picc, clock, 1000));
+
+  // A fresh command starts a fresh budget: the same card passes at 2 s.
+  FakeClock clock2;
+  TimedPicc picc2;
+  picc2.clock = &clock2;
+  picc2.step_ms = 100;
+  picc2.picc.responses = picc.picc.responses;
+  block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu.data(), apdu.size(), resp, sizeof(resp),
+                                   resp_len, block, 64, picc2, clock2, 2000));
+  ASSERT_EQ(resp_len, 2);
+  END_TEST();
+}
+
+static void test_wtx_budget_survives_clock_wrap() {
+  BEGIN_TEST("Time budget: a millisecond clock wrapping mid command does not end it early or late");
+  FakeClock clock;
+  clock.now_ms = 0xFFFFFF00u;  // 256 ms before the wrap
+  TimedPicc picc;
+  picc.clock = &clock;
+  picc.step_ms = 100;
+  for (int i = 0; i < 8; ++i) picc.picc.responses.push_back(swtx(0x01));
+  picc.picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 64, picc, clock, 1000));
+
+  FakeClock clock2;
+  clock2.now_ms = 0xFFFFFF00u;
+  TimedPicc picc2;
+  picc2.clock = &clock2;
+  picc2.step_ms = 100;
+  for (int i = 0; i < 20; ++i) picc2.picc.responses.push_back(swtx(0x01));
+  picc2.picc.responses.push_back(iblock(0, false, {0x90, 0x00}));
+  block = 0;
+  ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                    resp_len, block, 64, picc2, clock2, 1000));
+  ASSERT_EQ(picc2.picc.sent.size(), 10);
+  END_TEST();
+}
+
+static void test_wtx_budget_stuck_clock_still_terminates() {
+  BEGIN_TEST("Time budget: a clock that never advances cannot make the wait endless");
+  FakeClock clock;
+  TimedPicc picc;
+  picc.clock = &clock;
+  picc.step_ms = 0;
+  for (int i = 0; i < 10000; ++i) picc.picc.responses.push_back(swtx(0x01));
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                    resp_len, block, 64, picc, clock));
+  ASSERT_EQ(picc.picc.sent.size(), static_cast<size_t>(kIsodepWtxRunawayWaits) + 1);
+  END_TEST();
+}
+
+static void test_wtx_budget_no_waits_ignores_clock() {
+  BEGIN_TEST("Time budget: a slow answer with no S(WTX) is not cut off by the budget");
+  // The budget bounds waiting the card asks for. A single slow frame is the
+  // frame timeout's business, below this layer.
+  FakeClock clock;
+  TimedPicc picc;
+  picc.clock = &clock;
+  picc.step_ms = 9000;
+  picc.picc.responses = {iblock(0, false, {0x90, 0x00})};
+
+  const uint8_t apdu[] = {0x80, 0xAA};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 64, picc, clock));
   ASSERT_EQ(resp_len, 2);
   END_TEST();
 }
@@ -672,6 +879,13 @@ int main() {
   test_wtx_up_to_limit_succeeds();
   test_wtx_one_past_limit_fails();
   test_wtx_limit_applies_per_frame();
+  test_wtx_budget_allows_many_short_waits();
+  test_wtx_budget_expires();
+  test_wtx_budget_default_is_five_seconds();
+  test_wtx_budget_is_per_command();
+  test_wtx_budget_survives_clock_wrap();
+  test_wtx_budget_stuck_clock_still_terminates();
+  test_wtx_budget_no_waits_ignores_clock();
   test_wtx_during_receive_chain();
 
   test_send_chaining();
