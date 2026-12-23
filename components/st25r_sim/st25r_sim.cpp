@@ -379,6 +379,15 @@ void ST25RSim::append_crc_a_() {
   fifo_out_.push_back((uint8_t)(crc >> 8));
 }
 
+// Whether a tag takes part in NFC-A anticollision at this cascade level. An
+// ISO 15693 tag never does, and a 4-byte UID has no second level: asking
+// uid_at_cl_ for one would read past the end of the UID.
+static bool has_nfca_cascade_level(const VirtualTag &tag, uint8_t cl) {
+  if (tag.type == TAG_ISO15693) return false;
+  if (cl == 0) return tag.uid.size() >= 4;
+  return cl == 1 && tag.uid.size() >= 7;
+}
+
 std::array<uint8_t, 4> ST25RSim::uid_at_cl_(const VirtualTag &tag,
                                              uint8_t cl) const {
   if (cl == 0) {
@@ -392,8 +401,7 @@ std::array<uint8_t, 4> ST25RSim::uid_at_cl_(const VirtualTag &tag,
 bool ST25RSim::matches_prefix_(const VirtualTag &tag, uint8_t cl,
                                const uint8_t *prefix, uint8_t prefix_full,
                                uint8_t prefix_bits) const {
-  if (cl > 0 && tag.uid.size() <= 4) return false;
-  if (cl > 1) return false;
+  if (!has_nfca_cascade_level(tag, cl)) return false;
   auto uid4 = uid_at_cl_(tag, cl);
   for (uint8_t i = 0; i < prefix_full; i++)
     if (uid4[i] != prefix[i]) return false;
@@ -791,6 +799,7 @@ void ST25RSim::on_transmit_crc_() {
     std::lock_guard<std::mutex> lk(tags_mutex_);
     for (size_t i = 0; i < virtual_tags_.size(); i++) {
       if (virtual_tags_[i].halted) continue;
+      if (!has_nfca_cascade_level(virtual_tags_[i], cl)) continue;
       auto uid_cl = uid_at_cl_(virtual_tags_[i], cl);
       if (uid_cl[0] == uid4[0] && uid_cl[1] == uid4[1] &&
           uid_cl[2] == uid4[2] && uid_cl[3] == uid4[3]) {
@@ -816,7 +825,7 @@ void ST25RSim::on_transmit_crc_() {
     std::lock_guard<std::mutex> lk(tags_mutex_);
     if (last_selected_valid_) {
       for (auto &t : virtual_tags_) {
-        if (!t.halted) {
+        if (!t.halted && has_nfca_cascade_level(t, last_selected_cl_)) {
           auto uid_cl = uid_at_cl_(t, last_selected_cl_);
           if (uid_cl == last_selected_uid_) { t.halted = true; break; }
         }
