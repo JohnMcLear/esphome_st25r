@@ -21,7 +21,12 @@
 //        bool tx(const uint8_t *frame, uint8_t frame_len,
 //                uint8_t *raw_resp, uint8_t &raw_len)
 //    It returns true on success and writes the raw frame received from the
-//    PICC (including the leading PCB) into raw_resp/raw_len. A single frame is
+//    PICC (including the leading PCB) into raw_resp/raw_len. It returns false
+//    when no good frame arrived: with raw_len 0 if nothing was received at
+//    all, and with raw_len non-zero if a frame arrived damaged (CRC, parity or
+//    framing error). It must never return true for a damaged frame: the error
+//    recovery below depends on it, and a truncated frame read as a good block
+//    corrupts the assembled answer. A single frame is
 //    never more than 255 bytes, so uint8_t lengths are correct here even though
 //    the assembled APDU either side can be much longer. It is taken by
 //    reference: a stateful callable passed by value would have its state
@@ -50,9 +55,6 @@
 // Deliberately not implemented
 // ----------------------------
 //  * DID and NAD. Single tag in the field, no addressing needed.
-//  * R(NAK) retransmission. A failed frame fails the exchange and the caller
-//    starts again, which for an access reader means the user taps twice. Retry
-//    logic that hides a genuinely bad RF path is worse than a second tap.
 //  * S(DESELECT) is recognised and treated as a hard stop, not answered.
 
 #include <cstdint>
@@ -92,6 +94,13 @@ static constexpr uint16_t kIsodepWtxRunawayWaits = 4096;
 // above. Kept at 40, which is where the count stood before the budget existed.
 static constexpr uint8_t kIsodepMaxWtxWaits = 40;
 
+// Error recovery frames (R(NAK), or R(ACK) while the card chains) sent for one
+// frame of ours before the exchange is given up. See isodep_send_and_settle().
+static constexpr uint8_t kIsodepMaxRecoveries = 3;
+// Of those, how many may follow complete silence. Each one costs a whole frame
+// timeout, and silence usually means the card has gone.
+static constexpr uint8_t kIsodepMaxSilentRecoveries = 1;
+
 // Guard against a PICC that chains without ever terminating.
 static constexpr uint16_t kIsodepMaxBlocks = 256;
 
@@ -103,6 +112,7 @@ static constexpr size_t kIsodepMaxFrame = 256;
 static constexpr uint8_t kPcbIBlockBase = 0x02;   // 000x xx1x
 static constexpr uint8_t kPcbChaining = 0x10;
 static constexpr uint8_t kPcbRAckBase = 0xA2;     // 101x xx1x, bit 4 clear
+static constexpr uint8_t kPcbRNakBase = 0xB2;     // 101x xx1x, bit 4 set
 static constexpr uint8_t kPcbSWtxResponse = 0xF2;
 static constexpr uint8_t kPcbSDeselect = 0xC2;
 
@@ -211,7 +221,19 @@ struct IsodepWtxTimeBudget {
 
 /// Send one frame and absorb any run of S(WTX) requests, returning the first
 /// frame that is not a wait. Returns false if the PICC asks for more time than
-/// `wtx` allows, or the transceive fails, or it deselects.
+/// `wtx` allows, or it deselects, or error recovery runs out.
+///
+/// Error recovery, ISO 14443-4 section 7.5.5. A frame that arrives damaged, or
+/// does not arrive, is not the end of the exchange:
+///  * rule 4: the reader sends R(NAK) carrying its current block number. A
+///    card that did receive our block repeats its last block (the answer, or
+///    its S(WTX) request). A card that never received it answers R(ACK) with
+///    the other block number, and rule 6 has us send the block again.
+///  * rule 5: while the card is chaining its answer to us the recovery frame
+///    is R(ACK), which is the frame we sent anyway, so it is sent again.
+/// At most kIsodepMaxRecoveries recovery frames go out per call. A silent card
+/// (tx returns false with raw_len 0) gets kIsodepMaxSilentRecoveries of them,
+/// so a card that has left the field is not waited for many times over.
 template <typename Tx, typename Wtx>
 inline bool isodep_send_and_settle(const uint8_t *frame, uint8_t frame_len,
                                    uint8_t *raw, uint8_t &raw_len,
@@ -222,23 +244,65 @@ inline bool isodep_send_and_settle(const uint8_t *frame, uint8_t frame_len,
   uint8_t out_len = frame_len;
   std::memcpy(out, frame, frame_len);
 
+  const uint8_t block_number = static_cast<uint8_t>(frame[0] & 0x01);
+  const bool frame_is_r_ack = (frame[0] & 0xF6) == kPcbRAckBase;
+  const bool frame_is_chained_i = (frame[0] & 0xC0) == 0x00 && (frame[0] & kPcbChaining) != 0;
+  uint8_t recoveries = 0;
+  uint8_t silent_recoveries = 0;
+
   wtx.begin_frame();
   while (true) {
     raw_len = 0;
-    if (!tx(out, out_len, raw, raw_len)) {
+    const bool arrived = tx(out, out_len, raw, raw_len);
+    kind = arrived ? isodep_classify(raw, raw_len) : IsodepFrameKind::Unusable;
+
+    if (arrived && kind == IsodepFrameKind::Deselect) {
       return false;
     }
-    kind = isodep_classify(raw, raw_len);
-    if (kind != IsodepFrameKind::SWtxRequest) {
-      return kind != IsodepFrameKind::Unusable && kind != IsodepFrameKind::Deselect;
+
+    if (!arrived || kind == IsodepFrameKind::Unusable) {
+      const bool silent = !arrived && raw_len == 0;
+      if (recoveries >= kIsodepMaxRecoveries ||
+          (silent && silent_recoveries >= kIsodepMaxSilentRecoveries)) {
+        return false;
+      }
+      ++recoveries;
+      if (silent) {
+        ++silent_recoveries;
+      }
+      out[0] = static_cast<uint8_t>((frame_is_r_ack ? kPcbRAckBase : kPcbRNakBase) | block_number);
+      out_len = 1;
+      continue;
     }
-    if (!wtx.allow_wait()) {
-      return false;
+
+    if (kind == IsodepFrameKind::SWtxRequest) {
+      if (!wtx.allow_wait()) {
+        return false;
+      }
+      // Grant the wait by echoing WTXM back in an S(WTX) response.
+      out[0] = kPcbSWtxResponse;
+      out[1] = raw[1];
+      out_len = 2;
+      continue;
     }
-    // Grant the wait by echoing WTXM back in an S(WTX) response.
-    out[0] = kPcbSWtxResponse;
-    out[1] = raw[1];
-    out_len = 2;
+
+    if (kind == IsodepFrameKind::RAck && recoveries > 0 && !frame_is_r_ack) {
+      // Answer to our R(NAK). The same block number as ours acknowledges a
+      // chained block the card did receive (only its R(ACK) was lost). The
+      // other block number means our block never arrived: send it again.
+      const bool same_number = (raw[0] & 0x01) == block_number;
+      if (same_number && frame_is_chained_i) {
+        return true;
+      }
+      if (same_number) {
+        return false;  // An R(ACK) cannot answer an unchained I-Block.
+      }
+      std::memcpy(out, frame, frame_len);
+      out_len = frame_len;
+      continue;
+    }
+
+    return true;
   }
 }
 

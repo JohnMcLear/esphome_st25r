@@ -1507,8 +1507,13 @@ bool ST25R::isodep_transceive_ex_(const uint8_t *apdu, size_t apdu_len, uint8_t 
 #else
     App.feed_wdt();
 #endif
+    this->last_rx_error_ = false;
     if (!this->transceive_(frame, frame_len, raw_resp, raw_len) || raw_len < 1) {
-      ESP_LOGD(TAG, "ISO-DEP: transceive_ failed (raw_len=%u)", raw_len);
+      // raw_len tells isodep_exchange_apdu() what kind of failure this was:
+      // non-zero for a damaged frame, zero for silence.
+      const bool damaged = this->last_rx_error_;
+      ESP_LOGD(TAG, "ISO-DEP: no good frame (%s)", damaged ? "damaged" : "silence");
+      raw_len = damaged ? 1 : 0;
       return false;
     }
     char hex[32 * 3 + 1];

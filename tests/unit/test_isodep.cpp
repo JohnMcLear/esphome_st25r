@@ -75,6 +75,9 @@ static const char *g_test_name = "";
 
 using Frame = std::vector<uint8_t>;
 
+/// A response equal to this makes the transceive report a damaged frame.
+static const std::vector<uint8_t> kDamaged = {0xDE, 0xAD, 0xBE, 0xEF, 0x00};
+
 /// Replays a fixed list of responses and records every frame it was given.
 /// A response of length 0 makes the transceive itself fail, which models a
 /// timeout rather than a protocol error.
@@ -93,6 +96,10 @@ struct ScriptedPicc {
     const Frame &r = responses[index++];
     if (r.empty()) {
       raw_len = 0;
+      return false;
+    }
+    if (r == kDamaged) {
+      raw_len = 1;  // something arrived, and it was not a good frame
       return false;
     }
     std::memcpy(raw_resp, r.data(), r.size());
@@ -744,8 +751,136 @@ static void test_deselect_is_terminal() {
   END_TEST();
 }
 
-static void test_nak_is_not_retried() {
-  BEGIN_TEST("R(NAK) fails the exchange, deliberately, rather than retransmitting");
+static void test_damaged_answer_is_asked_for_again() {
+  BEGIN_TEST("A damaged answer gets R(NAK) and the card's repeat is used");
+  ScriptedPicc picc;
+  picc.responses = {kDamaged, iblock(0, false, {0x6F, 0x00, 0x90, 0x00})};
+  const uint8_t apdu[] = {0x00, 0xA4};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 128, picc));
+  ASSERT_EQ(resp_len, 4);
+  ASSERT_EQ(picc.sent.size(), 2);
+  ASSERT_EQ(picc.sent[1].size(), 1);
+  ASSERT_EQ(picc.sent[1][0], 0xB2);
+  ASSERT_EQ(block, 1);
+  END_TEST();
+}
+
+static void test_one_silence_is_recovered_two_are_not() {
+  BEGIN_TEST("Silence gets one R(NAK); a second silence ends the exchange");
+  const uint8_t apdu[] = {0x00, 0xA4};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 1;
+  ScriptedPicc picc;
+  picc.responses = {Frame{}, iblock(1, false, {0x90, 0x00})};
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 128, picc));
+  ASSERT_EQ(picc.sent.size(), 2);
+  ASSERT_EQ(picc.sent[1][0], 0xB3);
+
+  ScriptedPicc gone;
+  gone.responses = {Frame{}, Frame{}, iblock(0, false, {0x90, 0x00})};
+  block = 0;
+  ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                    resp_len, block, 128, gone));
+  ASSERT_EQ(gone.sent.size(), 2);
+  ASSERT_EQ(resp_len, 0);
+  END_TEST();
+}
+
+static void test_recovery_gives_up() {
+  BEGIN_TEST("Recovery stops after kIsodepMaxRecoveries frames");
+  ScriptedPicc picc;
+  picc.responses = {kDamaged, kDamaged, kDamaged, kDamaged, iblock(0, false, {0x90, 0x00})};
+  const uint8_t apdu[] = {0x00, 0xA4};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_FALSE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                    resp_len, block, 128, picc));
+  ASSERT_EQ(picc.sent.size(), static_cast<size_t>(1 + kIsodepMaxRecoveries));
+  END_TEST();
+}
+
+static void test_block_the_card_never_got_is_sent_again() {
+  BEGIN_TEST("R(ACK) with the other block number after R(NAK): our block is resent");
+  ScriptedPicc picc;
+  picc.responses = {kDamaged, rack(1), iblock(0, false, {0x90, 0x00})};
+  const uint8_t apdu[] = {0x00, 0xA4, 0x04};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 128, picc));
+  ASSERT_EQ(picc.sent.size(), 3);
+  ASSERT_EQ(picc.sent[1][0], 0xB2);
+  ASSERT_EQ(picc.sent[2].size(), picc.sent[0].size());
+  ASSERT_TRUE(picc.sent[2] == picc.sent[0]);
+  ASSERT_EQ(resp_len, 2);
+  END_TEST();
+}
+
+static void test_damaged_frame_while_card_chains() {
+  BEGIN_TEST("A damaged frame mid answer: R(ACK) is repeated, nothing is doubled");
+  ScriptedPicc picc;
+  picc.responses = {iblock(0, true, {0x01, 0x02, 0x03}), kDamaged, iblock(1, false, {0x04, 0x90, 0x00})};
+  const uint8_t apdu[] = {0x00, 0xB0};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 128, picc));
+  const uint8_t expected[] = {0x01, 0x02, 0x03, 0x04, 0x90, 0x00};
+  ASSERT_EQ(resp_len, sizeof(expected));
+  ASSERT_TRUE(std::memcmp(resp, expected, sizeof(expected)) == 0);
+  ASSERT_EQ(picc.sent.size(), 3);
+  ASSERT_EQ(picc.sent[1][0], 0xA3);
+  ASSERT_EQ(picc.sent[2][0], 0xA3);
+  END_TEST();
+}
+
+static void test_damaged_frame_during_wtx() {
+  BEGIN_TEST("A damaged frame after an S(WTX) grant: R(NAK), the request repeats, the wait goes on");
+  ScriptedPicc picc;
+  picc.responses = {swtx(0x05), kDamaged, swtx(0x05), iblock(0, false, {0x90, 0x00})};
+  const uint8_t apdu[] = {0x80, 0x80};
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  ASSERT_TRUE(isodep_exchange_apdu(apdu, sizeof(apdu), resp, sizeof(resp),
+                                   resp_len, block, 128, picc));
+  ASSERT_EQ(picc.sent.size(), 4);
+  ASSERT_EQ(picc.sent[1][0], 0xF2);
+  ASSERT_EQ(picc.sent[2][0], 0xB2);
+  ASSERT_EQ(picc.sent[3][0], 0xF2);
+  END_TEST();
+}
+
+static void test_lost_ack_while_we_chain() {
+  BEGIN_TEST("Our chained block: a lost R(ACK) is recovered without resending the block");
+  ScriptedPicc picc;
+  picc.responses = {kDamaged, rack(0), iblock(1, false, {0x90, 0x00})};
+  std::vector<uint8_t> apdu(20, 0x55);
+  uint8_t resp[64];
+  size_t resp_len = 0;
+  uint8_t block = 0;
+  // FSC 16 leaves 13 bytes a frame, so 20 bytes go out as two blocks.
+  ASSERT_TRUE(isodep_exchange_apdu(apdu.data(), apdu.size(), resp, sizeof(resp),
+                                   resp_len, block, 16, picc));
+  ASSERT_EQ(picc.sent.size(), 3);
+  ASSERT_EQ(picc.sent[0][0], 0x12);
+  ASSERT_EQ(picc.sent[1][0], 0xB2);
+  ASSERT_EQ(picc.sent[2][0], 0x03);
+  ASSERT_EQ(picc.sent[2].size(), 8);
+  END_TEST();
+}
+
+static void test_card_sending_nak_ends_the_exchange() {
+  BEGIN_TEST("A card that only ever answers R(NAK) ends the exchange after the recovery limit");
   ScriptedPicc picc;
   picc.responses = {Frame{0xB2}};
 
@@ -897,7 +1032,14 @@ int main() {
   test_both_directions_chain();
 
   test_deselect_is_terminal();
-  test_nak_is_not_retried();
+  test_damaged_answer_is_asked_for_again();
+  test_one_silence_is_recovered_two_are_not();
+  test_recovery_gives_up();
+  test_block_the_card_never_got_is_sent_again();
+  test_damaged_frame_while_card_chains();
+  test_damaged_frame_during_wtx();
+  test_lost_ack_while_we_chain();
+  test_card_sending_nak_ends_the_exchange();
   test_transceive_failure_propagates();
   test_empty_apdu_rejected();
   test_endless_picc_chaining_terminates();

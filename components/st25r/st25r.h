@@ -298,6 +298,10 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   std::unique_ptr<nfc::NfcTag> read_tag_type4_(std::vector<uint8_t> &uid);
   uint8_t isodep_block_number_{0};
   bool isodep_active_{false};  // true between RATS and DESELECT
+  // Set by a transport's transceive when a frame arrived but the chip flagged a
+  // receive error (CRC, parity, framing). Lets ISO-DEP tell a damaged frame
+  // from silence.
+  bool last_rx_error_{false};
   // Frame size the PICC advertised in its ATS. Defaults to the ISO minimum so
   // that a tag which sends a short ATS is still talked to correctly.
   uint16_t isodep_fsc_{32};

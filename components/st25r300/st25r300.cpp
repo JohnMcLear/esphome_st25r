@@ -304,6 +304,10 @@ bool ST25R300::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uin
   uint32_t start = millis();
   resp_len = 0;
   bool tx_done = false;
+  // The IRQ registers clear on read, so remember a receive error seen on any
+  // pass: it can be raised before the end-of-receive bit.
+  bool rx_error = false;
+  this->last_rx_error_ = false;
 
   while (millis() - start < timeout_ms) {
     this->irq_triggered_ = false;
@@ -312,6 +316,8 @@ bool ST25R300::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uin
   this->read_register(ST25R300_REG_IRQ_STATUS3);
 
     if (irq1 & ST25R300_IRQ1_TXE) tx_done = true;
+    if (tx_done && (irq1 & ST25R300_IRQ1_RX_ERR))
+      rx_error = true;
 
     if (tx_done) {
       uint8_t f1 = this->read_register(ST25R300_REG_FIFO_STATUS1);
@@ -322,6 +328,18 @@ bool ST25R300::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uin
         start = millis();
       }
       if ((irq1 & ST25R300_IRQ1_RXE) || (irq2 & ST25R300_IRQ2_NRE)) {
+        // A frame the chip flagged (CRC, parity or framing error) is not a
+        // frame. In an ISO-DEP session it used to be handed up as a good
+        // block: a 62-byte answer cut to 6 bytes was acknowledged and the
+        // exchange was lost. Report it as a damaged frame instead, so the
+        // ISO-DEP layer can ask the card to send it again. Outside ISO-DEP
+        // (anticollision) errors are expected and handled by the callers.
+        if (rx_error && with_crc && this->isodep_active_) {
+          ESP_LOGD(TAG, "ISO-DEP rx error: %u byte(s) discarded, IRQ1=0x%02X IRQ2=0x%02X", resp_len, irq1, irq2);
+          this->last_rx_error_ = true;
+          resp_len = 0;
+          return false;
+        }
         // RX_CRC validates but does not strip; helper extracted to st25r/isodep_wtx.h
         // so the rule is host-unit-tested. See test_st25r300_crc_strip.cpp.
         st25r::strip_trailing_crc(resp_len, with_crc);
