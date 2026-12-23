@@ -4,6 +4,9 @@
 #include "scan_step.h"
 #include "st25r3916_frame.h"
 #include "esphome/core/application.h"
+#ifdef USE_ESP32
+#include <esp_task_wdt.h>
+#endif
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
@@ -1495,7 +1498,15 @@ bool ST25R::isodep_transceive_ex_(const uint8_t *apdu, size_t apdu_len, uint8_t 
     // One command can keep the loop here for the whole S(WTX) budget
     // (kIsodepWtxBudgetMs), which is as long as the task watchdog allows.
     // Every frame, S(WTX) answers included, comes through here, so feed it.
+#ifdef USE_ESP32
+    // Only a task the watchdog is watching may feed it: callers may run the
+    // exchange in a task of their own, and feeding from there logs an error.
+    if (esp_task_wdt_status(nullptr) == ESP_OK) {
+      App.feed_wdt();
+    }
+#else
     App.feed_wdt();
+#endif
     if (!this->transceive_(frame, frame_len, raw_resp, raw_len) || raw_len < 1) {
       ESP_LOGD(TAG, "ISO-DEP: transceive_ failed (raw_len=%u)", raw_len);
       return false;
