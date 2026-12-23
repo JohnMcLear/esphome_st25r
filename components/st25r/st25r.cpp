@@ -3,6 +3,7 @@
 #include "isodep_apdu.h"
 #include "scan_step.h"
 #include "st25r3916_frame.h"
+#include "esphome/core/application.h"
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
@@ -1491,6 +1492,10 @@ bool ST25R::isodep_transceive_ex_(const uint8_t *apdu, size_t apdu_len, uint8_t 
   uint16_t loop_count = 0;
   auto tx = [this, &loop_count](const uint8_t *frame, uint8_t frame_len,
                                  uint8_t *raw_resp, uint8_t &raw_len) -> bool {
+    // One command can keep the loop here for the whole S(WTX) budget
+    // (kIsodepWtxBudgetMs), which is as long as the task watchdog allows.
+    // Every frame, S(WTX) answers included, comes through here, so feed it.
+    App.feed_wdt();
     if (!this->transceive_(frame, frame_len, raw_resp, raw_len) || raw_len < 1) {
       ESP_LOGD(TAG, "ISO-DEP: transceive_ failed (raw_len=%u)", raw_len);
       return false;
