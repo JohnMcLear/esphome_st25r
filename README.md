@@ -62,6 +62,7 @@ Flash, open logs — you should see `ST25R initialized successfully` and then a 
 | `nfcb_enabled` | `true` | Enable ISO 14443B (NFC-B) tag detection alongside NFC-A |
 | `aat_enabled` | `true` | Automatic Antenna Tuning — hill-climbing optimizer for max range (requires varicaps) |
 | `suppress_on_tag_for_isodep` | `false` | Skip the `on_tag` fire for ISO-DEP (Type 4A) tags. Recommended `true` for mixed passive + Android HCE deployments — see "Passive tags + HCE phones" below. |
+| `isodep_frame_timeout` | `309ms` | *ST25R300 only.* Longest wait for one ISO-DEP frame from the card, programmed into the chip's no-response timer (up to 19 s). Raise it for cards that ask for long S(WTX) extensions. |
 | `mifare_key_a` | `FFFFFFFFFFFF` | Mifare Classic Key A (12 hex chars) |
 | `mifare_key_b` | `FFFFFFFFFFFF` | Mifare Classic Key B (12 hex chars) |
 | `health_check_enabled` | `true` | Periodically verify chip identity via IC_IDENTITY register |
@@ -380,6 +381,8 @@ on_tag:
 > **Tested on STEVAL-MB17149B** with a random-UID payment card (SAK=0x20): NFC-A UID changed every scan (08D28688, 0889CE54, 0893A298...) but SEID remained constant across all reads.
 
 > **Note:** `send_apdu()` can be called multiple times within the same `on_tag` lambda for multi-step conversations. The I-Block block number toggles automatically.
+
+> **Long APDUs:** commands and responses longer than one ISO-DEP frame are carried with I-Block chaining in both directions. `send_apdu()` chains long commands but bounds the response to 63 bytes. For longer responses use `send_apdu_ex(apdu, apdu_len, resp, resp_capacity, resp_len)`, which takes `size_t` lengths and fails rather than truncating if the response does not fit `resp_capacity`.
 
 ---
 

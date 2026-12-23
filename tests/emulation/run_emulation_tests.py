@@ -1012,10 +1012,12 @@ class TestIsoDepType4:
         proc.wait_for(r"T4T CC: NDEF file=0xE104", timeout=10)
 
     def test_isodep_long_commands_arrive_whole(self, sim):
-        """31/32/33/63-byte I-Block commands reach the tag at full length.
+        """31/32/33/63-byte commands reach the tag at full length.
 
         With NUM_TX_BYTES1 written as len >> 8, 32 bytes and over went out
-        32 bytes short and the sim answered 6700 (wrong length).
+        32 bytes short and the sim answered 6700 (wrong length). The 63-byte
+        command no longer fits one frame at the sim's FSC of 64 (PCB + 63 +
+        CRC is 66), so it also covers command chaining at the boundary.
         """
         proc, _, _ = sim
         for name in ("tx31", "tx32", "tx33", "tx63"):
@@ -1036,6 +1038,24 @@ class TestIsoDepType4:
         line = proc.wait_for(r"ISODEP_APDU rx65 ", timeout=10)
         assert "ok=0" in line, line
         proc.wait_for(r"exceeds the 64-byte buffer", timeout=5)
+
+    def test_isodep_chained_command(self, sim):
+        """A 135-byte command is sent as chained I-Blocks and arrives whole."""
+        proc, _, _ = sim
+        line = proc.wait_for(r"ISODEP_APDU tx135 ", timeout=10)
+        assert "ok=1 len=6 sw=9000" in line, line
+
+    def test_isodep_chained_response(self, sim):
+        """A 200-byte answer comes back as chained I-Blocks, reassembled in order."""
+        proc, _, _ = sim
+        line = proc.wait_for(r"ISODEP_APDU_EX rx200 ", timeout=10)
+        assert "ok=1 len=202 data=1 sw=9000" in line, line
+
+    def test_isodep_chained_response_over_capacity_fails(self, sim):
+        """A chained answer larger than the caller's buffer fails, not truncates."""
+        proc, _, _ = sim
+        line = proc.wait_for(r"ISODEP_APDU_EX rx200small ", timeout=10)
+        assert "ok=0 len=0" in line, line
 
     def test_type4_tag_removed(self, sim):
         proc, ctrl1, ctrl2 = sim

@@ -174,6 +174,24 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   ///   if (id(reader).send_apdu(select, sizeof(select), resp, len)) { /* check resp */ }
   bool send_apdu(const uint8_t *apdu, size_t apdu_len, uint8_t *resp, uint8_t &resp_len);
 
+  /// Same, but for exchanges too large to describe with a uint8_t length.
+  /// ISO 14443-4 block chaining is handled in both directions, so both the
+  /// command and the response may be far longer than one frame.
+  /// `resp_capacity` is the size of the caller's buffer. An overrun fails the
+  /// exchange rather than truncating, because a silently short APDU response
+  /// is worse than a failed tap.
+  bool send_apdu_ex(const uint8_t *apdu, size_t apdu_len, uint8_t *resp,
+                    size_t resp_capacity, size_t &resp_len);
+
+  /// PICC maximum frame size in bytes, from the ATS of the activated tag.
+  uint16_t isodep_fsc() const { return this->isodep_fsc_; }
+
+  /// Longest wait for one ISO-DEP frame from the card. Applied by chips that
+  /// support it (ST25R300, where it sets the no-response timer while ISO-DEP
+  /// is active). Default 309 ms, the previous fixed value. A card that has
+  /// been granted a long S(WTX) can need more.
+  void set_isodep_frame_timeout_ms(uint32_t ms) { this->isodep_frame_timeout_ms_ = ms; }
+
   /// Check if the most recently selected tag supports ISO-DEP (SAK & 0x20).
   bool is_isodep_active() const { return this->last_sak_ & 0x20; }
 
@@ -275,9 +293,28 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   // ISO 14443-4 (ISO-DEP / Type 4 tags)
   bool isodep_activate_(uint8_t *ats, uint8_t &ats_len);  // Send RATS, parse ATS
   bool isodep_transceive_(const uint8_t *apdu, size_t apdu_len, uint8_t *resp, uint8_t &resp_len);
+  bool isodep_transceive_ex_(const uint8_t *apdu, size_t apdu_len, uint8_t *resp,
+                             size_t resp_capacity, size_t &resp_len);
   std::unique_ptr<nfc::NfcTag> read_tag_type4_(std::vector<uint8_t> &uid);
   uint8_t isodep_block_number_{0};
   bool isodep_active_{false};  // true between RATS and DESELECT
+  // Set by a transport's transceive when a frame arrived but the chip flagged a
+  // receive error (CRC, parity, framing). Lets ISO-DEP tell a damaged frame
+  // from silence.
+  bool last_rx_error_{false};
+  // Frame size the PICC advertised in its ATS. Defaults to the ISO minimum so
+  // that a tag which sends a short ATS is still talked to correctly.
+  uint16_t isodep_fsc_{32};
+  uint32_t isodep_frame_timeout_ms_{309};
+  // Largest frame, in FSC terms (PCB + INF + CRC), this transport can put in
+  // the chip FIFO in one write. Outgoing I-Blocks are chained at
+  // min(FSC, this). The I2C transport overrides it: its write_fifo() moves at
+  // most 64 bytes.
+  virtual uint16_t isodep_max_tx_frame_() const { return 256; }
+  // Whether isodep_activate_() may negotiate a higher bit rate with PPS. The
+  // PPS path writes the ST25R3916 BIT_RATE register, so a chip with a
+  // different register map must not ask the card to change speed.
+  virtual bool isodep_pps_supported_() const { return true; }
   // ST25R3916 transceive_ex(): keep the two trailing FIFO bytes of a with-CRC
   // exchange instead of stripping them as CRC. Only for responses that carry
   // no CRC, i.e. the Mifare Classic AUTH nonce.

@@ -49,6 +49,11 @@ class ST25R300 : public st25r::ST25R {
   void pre_select() override;  // no-op: ST25R300 manages mode in transceive_ex()
   uint8_t read_fifo_status1() override;
   uint8_t read_collision_display() override;
+  // The base PPS path writes the ST25R3916 BIT_RATE address (0x04), which is
+  // TX_MOD1 on this chip, and nothing here switches the ST25R300's bit rate.
+  // A card that accepted PPS would move off 106 kbit/s while the reader
+  // stayed on it, so never send PPS.
+  bool isodep_pps_supported_() const override { return false; }
 
   // ST25R300-specific: send a 7-bit ISO14443A short frame (WUPA=0x52 or REQA=0x26).
   // ST25R300 has no dedicated WUPA/REQA command; must be done via FIFO + TRANSMIT_DATA.

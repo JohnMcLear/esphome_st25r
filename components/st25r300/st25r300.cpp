@@ -112,12 +112,18 @@ void ST25R300::update() {
   // ST25R::update() — same protocol, different chip. Uses the base
   // transceive_ (virtual dispatch through transceive_ex).
   if (this->last_sak_ & 0x20) {
+    // Leave ISO-DEP mode first and put the ~5 ms anticollision NRT back (the
+    // ISO-DEP path may have raised it to seconds), so a DESELECT to a card
+    // that has already gone waits 10 ms, not a full ISO-DEP frame time.
+    this->isodep_active_ = false;
+    this->write_register(ST25R300_REG_NRT_CONF1, 0x00);
+    this->write_register(ST25R300_REG_NRT_CONF2, 0x04);
+    this->write_register(ST25R300_REG_NRT_CONF3, 0x23);
     uint8_t deselect[] = {0xC2};  // S-Block DESELECT, no DID
     uint8_t dsl_resp[kSt25r300RxCapacity];  // transceive_ex() may fill up to 64 bytes
     uint8_t dsl_len = 0;
     this->transceive_(deselect, 1, dsl_resp, dsl_len, 10);
     this->last_sak_ = 0;
-    this->isodep_active_ = false;
   }
 
   this->saved_anticol_valid_ = false;
@@ -245,13 +251,34 @@ bool ST25R300::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uin
   // During ISO-DEP sessions (Android HCE phones), the chip's NRT is still
   // configured for the short NFC-A anticollision window (~5ms) and fires
   // IRQ_NRE well before an HCE service can respond (which takes ~80-150ms
-  // on cold-tap to bind, then more to transmit). Bump NRT to its 16-bit max
-  // (~309ms) for any transceive while ISO-DEP is active so the chip waits
-  // for the phone's response instead of aborting early.
+  // on cold-tap to bind, then more to transmit). Raise NRT to the ISO-DEP
+  // frame timeout (set_isodep_frame_timeout_ms, default ~309 ms) for any
+  // transceive while ISO-DEP is active so the chip waits for the card's
+  // response instead of aborting early.
+  //
+  // Up to 309 ms the timer counts 64/fc steps (4.72 us, NRT_CONF1 = 0x00), as
+  // before. Above that it counts 4096/fc steps (302 us, NRT_CONF1 = 0x01),
+  // giving up to about 19.8 s, because a card granted a long S(WTX) can need
+  // more than 309 ms for one frame.
   if (this->isodep_active_) {
-    this->write_register(ST25R300_REG_NRT_CONF1, 0x00);  // nrt_step=0 → 4.72µs/step
-    this->write_register(ST25R300_REG_NRT_CONF2, 0xFF);  // nrt[15:8]
-    this->write_register(ST25R300_REG_NRT_CONF3, 0xFF);  // nrt[7:0] → 65535 × 4.72µs ≈ 309ms
+    const uint32_t ms = this->isodep_frame_timeout_ms_;
+    uint8_t step = 0x00;
+    uint64_t steps = ((uint64_t) ms * 13560000ULL + 63999ULL) / 64000ULL;
+    if (steps > 0xFFFF) {
+      step = 0x01;
+      steps = ((uint64_t) ms * 13560000ULL + 4095999ULL) / 4096000ULL;
+      if (steps > 0xFFFF)
+        steps = 0xFFFF;
+    }
+    if (steps == 0)
+      steps = 1;
+    this->write_register(ST25R300_REG_NRT_CONF1, step);
+    this->write_register(ST25R300_REG_NRT_CONF2, (uint8_t) (steps >> 8));
+    this->write_register(ST25R300_REG_NRT_CONF3, (uint8_t) (steps & 0xFF));
+    // The software deadline is only a backstop behind the chip's timer. The
+    // default 150 ms transceive_() deadline used to cut the 309 ms NRT short.
+    if (timeout_ms < ms + 20)
+      timeout_ms = ms + 20;
   }
 
   this->write_register(ST25R300_REG_TX_FRAME1, (uint8_t)((len >> 5) & 0xFF));
@@ -277,6 +304,10 @@ bool ST25R300::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uin
   uint32_t start = millis();
   resp_len = 0;
   bool tx_done = false;
+  // The IRQ registers clear on read, so remember a receive error seen on any
+  // pass: it can be raised before the end-of-receive bit.
+  bool rx_error = false;
+  this->last_rx_error_ = false;
 
   while (millis() - start < timeout_ms) {
     this->irq_triggered_ = false;
@@ -285,6 +316,8 @@ bool ST25R300::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uin
   this->read_register(ST25R300_REG_IRQ_STATUS3);
 
     if (irq1 & ST25R300_IRQ1_TXE) tx_done = true;
+    if (tx_done && (irq1 & ST25R300_IRQ1_RX_ERR))
+      rx_error = true;
 
     if (tx_done) {
       uint8_t f1 = this->read_register(ST25R300_REG_FIFO_STATUS1);
@@ -295,6 +328,18 @@ bool ST25R300::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uin
         start = millis();
       }
       if ((irq1 & ST25R300_IRQ1_RXE) || (irq2 & ST25R300_IRQ2_NRE)) {
+        // A frame the chip flagged (CRC, parity or framing error) is not a
+        // frame. In an ISO-DEP session it used to be handed up as a good
+        // block: a 62-byte answer cut to 6 bytes was acknowledged and the
+        // exchange was lost. Report it as a damaged frame instead, so the
+        // ISO-DEP layer can ask the card to send it again. Outside ISO-DEP
+        // (anticollision) errors are expected and handled by the callers.
+        if (rx_error && with_crc && this->isodep_active_) {
+          ESP_LOGD(TAG, "ISO-DEP rx error: %u byte(s) discarded, IRQ1=0x%02X IRQ2=0x%02X", resp_len, irq1, irq2);
+          this->last_rx_error_ = true;
+          resp_len = 0;
+          return false;
+        }
         // RX_CRC validates but does not strip; helper extracted to st25r/isodep_wtx.h
         // so the rule is host-unit-tested. See test_st25r300_crc_strip.cpp.
         st25r::strip_trailing_crc(resp_len, with_crc);
