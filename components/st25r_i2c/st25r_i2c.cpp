@@ -1,6 +1,7 @@
 #include "st25r_i2c.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/components/st25r/st25r3916_frame.h"
 #include <cstring>
 
 namespace esphome {
@@ -26,8 +27,9 @@ void ST25RI2c::dump_config() {
 
 uint8_t ST25RI2c::read_register(uint8_t reg) {
   uint8_t value = 0;
-  uint8_t addr = 0x40 | (reg & 0x3F);
-  auto err = this->i2c::I2CDevice::write_read(&addr, 1, &value, 1);
+  uint8_t addr[2];
+  size_t addr_len = st25r::st25r3916_encode_register(reg, 0x40, addr);
+  auto err = this->i2c::I2CDevice::write_read(addr, addr_len, &value, 1);
   if (err != i2c::ERROR_OK) {
     ESP_LOGW(TAG, "read_register(0x%02X): I2C error %d", reg, (int) err);
   }
@@ -35,8 +37,10 @@ uint8_t ST25RI2c::read_register(uint8_t reg) {
 }
 
 void ST25RI2c::write_register(uint8_t reg, uint8_t value) {
-  uint8_t data[2] = { (uint8_t)(0x00 | (reg & 0x3F)), value };
-  auto err = this->i2c::I2CDevice::write(data, 2);
+  uint8_t data[3];
+  size_t len = st25r::st25r3916_encode_register(reg, 0x00, data);
+  data[len++] = value;
+  auto err = this->i2c::I2CDevice::write(data, len);
   if (err != i2c::ERROR_OK) {
     ESP_LOGW(TAG, "write_register(0x%02X, 0x%02X): I2C error %d", reg, value, (int) err);
   }

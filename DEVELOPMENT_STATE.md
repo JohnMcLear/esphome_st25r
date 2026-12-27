@@ -89,6 +89,6 @@ On the non-B Elechouse module (small ferrite antenna, untuned) `lf_en=1` still w
 
 ---
 
-## SPI Space B Limitation
+## Space B Registers
 
-`write_register()` masks `addr & 0x3F`, so Space B registers (0x40–0x7F) cannot be written via the normal path. CORR_CONF1/2 are left at factory defaults. Do not add Space B writes to `reset_()` — they corrupt Space A registers.
+Space B registers (0x40–0x7F) need the prefix `0xFB` before the address. Both transports send it. Without the prefix, a write goes to the Space A register with the same low 6 bits.

@@ -42,6 +42,22 @@ inline void st25r3916_encode_num_tx(size_t n_bytes, bool /*with_crc*/, uint8_t &
   reg2 = static_cast<uint8_t>((n_bytes & 0x1F) << 3);
 }
 
+// Register access over I2C: writes the bytes that come before the data to out
+// and returns how many there are (1 or 2). `mode` is 0x00 for a write and 0x40
+// for a read.
+//
+// Bit 0x40 of a register constant marks Space B. Space B needs the prefix 0xFB
+// before the address byte. Without the prefix, the access goes to the Space A
+// register with the same low 6 bits.
+static constexpr uint8_t kSt25r3916SpaceB = 0xFB;
+inline size_t st25r3916_encode_register(uint8_t reg, uint8_t mode, uint8_t *out) {
+  size_t len = 0;
+  if (reg & 0x40)
+    out[len++] = kSt25r3916SpaceB;
+  out[len++] = static_cast<uint8_t>(mode | (reg & 0x3F));
+  return len;
+}
+
 // Number of bytes currently in the FIFO.
 //
 // DS12484 4.5.36/4.5.37: the FIFO holds 512 bytes, so the count is 10 bits.

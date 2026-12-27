@@ -20,7 +20,7 @@ This component is primarily designed for **ST25R3916/ST25R3916B** but supports m
 - **ST25R39xx → ST25R39xxB:** TX_DRIVER register (0x28) has different bit mapping; capacitive sensing removed
 - **ST25R39xx → ST25R200/100:** Not pin-compatible; FIFO halved; no I²C; no high bit rates
 - **ST25R39xx → ST25R500:** Not pin-compatible; GPIO multiplexing changed; NFC-V up to 212 kbps
-- **Space B registers (0x40–0x7F):** Current driver masks `addr & 0x3F`, preventing writes without modification
+- **Space B registers (0x40–0x7F):** Need the prefix `0xFB` before the address; both transports send it
 
 See `memory/st25r_variant_comparison.md` for comprehensive variant details and `memory/st25r_register_differences.md` for register-level differences.
 
@@ -124,7 +124,7 @@ virtual void write_fifo(const uint8_t *data, size_t len) = 0;
 virtual void read_fifo(uint8_t *data, size_t len) = 0;
 ```
 
-> **Note:** `write_register` masks `addr & 0x3F`, so Space B registers (0x40–0x7F) cannot be written via the SPI transport without fixing the driver.
+> **Note:** Bit `0x40` of `reg` marks a Space B register. The transport must then send the prefix `0xFB` before the address. Without it, the access goes to the Space A register with the same low 6 bits.
 
 ---
 
@@ -479,15 +479,13 @@ Verified against DS12484 Rev 8 (ST25R3916). All addresses are Space A (0x00–0x
 
 ### Space B Registers (0x40–0x7F)
 
-> **Critical:** The SPI `write_register()` masks `addr & 0x3F`, so Space B registers **cannot be written** without fixing the driver.
+> The SPI and I2C transports send the prefix `0xFB` for these registers, so `read_register()` and `write_register()` can be used as usual.
 
 **Space B by Variant:**
 - **ST25R39xx:** Capacitive sensing (0x40–0x4F), CORR_CONF (0x60–0x6F)
 - **ST25R39xxB:** AWS registers (0x50–0x5F), EMD registers (0x60–0x6F), TAD (0x40–0x4F)
 - **ST25R500:** GPIO multiplexing (0x60–0x6F)
 - **ST25R200/100:** Minimal Space B support
-
-**Leave Space B registers at factory defaults** unless driver is updated to support Space B writes.
 
 ---
 

@@ -188,7 +188,6 @@ Send `ST25R_CMD_RESET_RX_GAIN` (0xD5) before each transceive (both `transceive_e
 
 - **SPI Mode wrong in `st25r_spi.h`**: should be `CLOCK_PHASE_TRAILING` (Mode 1), currently `CLOCK_PHASE_LEADING` — works in practice due to signal timing margins.
 - **IC identity check**: `(ic_identity >> 3) != 0x05` should be `(ic_identity & 0xF8) != 0x28`.
-- **Space B register access broken**: `write_register()` masks `addr & 0x3F`, so registers 0x40–0x7F cannot be written via normal path. CORR_CONF1/2 left at factory defaults.
 
 ---
 
