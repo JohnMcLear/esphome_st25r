@@ -1,6 +1,7 @@
 /*
- * Unit tests for st25r3916_frame.h: the ST25R3916 transmit length encoding
- * and the receive path of ST25R::transceive_ex().
+ * Unit tests for st25r3916_frame.h: the ST25R3916 transmit length encoding,
+ * the register addressing over I2C and the receive path of
+ * ST25R::transceive_ex().
  *
  * The receive tests run the driver's own drain/finish helpers against a mock
  * chip that models the parts of DS12484 that matter here:
@@ -284,12 +285,28 @@ static void test_short_frame_not_stripped() {
   PASS("1-byte frame (NTAG ACK) survives CRC strip");
 }
 
+// ---- Register addressing ----
+
+static void test_register(uint8_t reg, uint8_t mode, const std::vector<uint8_t> &want) {
+  uint8_t out[2] = {0, 0};
+  size_t len = st25r3916_encode_register(reg, mode, out);
+  std::vector<uint8_t> got(out, out + len);
+  CHECK(got == want, "reg 0x%02X mode 0x%02X: %u bytes, first 0x%02X", reg, mode, (unsigned) len, out[0]);
+  PASS("reg 0x%02X mode 0x%02X uses %u address byte(s)", reg, mode, (unsigned) len);
+}
+
 int main() {
   printf("\n=== ST25R3916 frame helper tests ===\n\n");
 
   printf("[TX length]\n");
   test_num_tx_roundtrip();
   test_num_tx_register_values();
+
+  printf("\n[Register addressing]\n");
+  test_register(0x05, 0x00, {0x05});        // ISO14443A_CONF, write
+  test_register(0x3F, 0x40, {0x7F});        // IC_IDENTITY, read
+  test_register(0x45, 0x00, {0xFB, 0x05});  // EMD_SUP_CONF (Space B), write
+  test_register(0x4C, 0x40, {0xFB, 0x4C});  // CORR_CONF1 (Space B), read
 
   printf("\n[RX FIFO count / capacity]\n");
   test_fifo_count_high_bits();
