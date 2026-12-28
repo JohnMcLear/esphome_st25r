@@ -268,6 +268,10 @@ bool ST25R::transceive_ex(const uint8_t *data, size_t len, uint8_t *resp, uint8_
     delay(1);
   }
 
+  // Only recorded here. The ISO-DEP path rejects the frame; other callers also
+  // receive frames without a CRC, which can raise these errors.
+  this->last_rx_error_ = st25r3916_rx_damaged(this->read_register(IRQ_ERROR));
+
   bool overflow = false;
   bool ok = st25r3916_finish_rx(received, kSt25r3916RxCapacity, with_crc && !this->rx_keep_crc_, resp_len, &overflow);
   if (overflow) {
@@ -1508,7 +1512,7 @@ bool ST25R::isodep_transceive_ex_(const uint8_t *apdu, size_t apdu_len, uint8_t 
     App.feed_wdt();
 #endif
     this->last_rx_error_ = false;
-    if (!this->transceive_(frame, frame_len, raw_resp, raw_len) || raw_len < 1) {
+    if (!this->transceive_(frame, frame_len, raw_resp, raw_len) || raw_len < 1 || this->last_rx_error_) {
       // raw_len tells isodep_exchange_apdu() what kind of failure this was:
       // non-zero for a damaged frame, zero for silence.
       const bool damaged = this->last_rx_error_;
