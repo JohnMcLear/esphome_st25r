@@ -42,6 +42,14 @@ inline void st25r3916_encode_num_tx(size_t n_bytes, bool /*with_crc*/, uint8_t &
   reg2 = static_cast<uint8_t>((n_bytes & 0x1F) << 3);
 }
 
+// True when IRQ_ERROR (0x1C) reports a CRC error (bit 7), a parity error (bit 6)
+// or a hard framing error (bit 4). A soft framing error (bit 5) alone does not
+// make the frame unusable.
+//
+// Only meaningful for a frame that must carry a CRC: the 4-bit NTAG ACK has
+// none, so the chip can report a CRC error for a good one.
+inline bool st25r3916_rx_damaged(uint8_t irq_error) { return (irq_error & 0xD0) != 0; }
+
 // Number of bytes currently in the FIFO.
 //
 // DS12484 4.5.36/4.5.37: the FIFO holds 512 bytes, so the count is 10 bits.

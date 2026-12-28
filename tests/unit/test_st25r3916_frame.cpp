@@ -284,6 +284,13 @@ static void test_short_frame_not_stripped() {
   PASS("1-byte frame (NTAG ACK) survives CRC strip");
 }
 
+// ---- Receive errors ----
+
+static void test_rx_damaged(uint8_t irq_error, bool want, const char *what) {
+  CHECK(st25r3916_rx_damaged(irq_error) == want, "IRQ_ERROR 0x%02X (%s), want %d", irq_error, what, want);
+  PASS("IRQ_ERROR 0x%02X (%s): %s", irq_error, what, want ? "damaged" : "usable");
+}
+
 int main() {
   printf("\n=== ST25R3916 frame helper tests ===\n\n");
 
@@ -316,6 +323,14 @@ int main() {
   test_ntag_read_is_16_bytes();
   test_keep_crc_when_not_stripping();
   test_short_frame_not_stripped();
+
+  printf("\n[RX errors]\n");
+  test_rx_damaged(0x00, false, "none");
+  test_rx_damaged(0x80, true, "CRC");
+  test_rx_damaged(0x40, true, "parity");
+  test_rx_damaged(0x10, true, "hard framing");
+  test_rx_damaged(0x90, true, "CRC and hard framing");
+  test_rx_damaged(0x20, false, "soft framing only");
 
   printf("\n=== Results: %d passed, %d failed ===\n", g_pass, g_fail);
   return g_fail > 0 ? 1 : 0;
